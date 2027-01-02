@@ -1,0 +1,131 @@
+#!/usr/bin/env node
+// git shim placed first on PATH by `lock.mjs run`.
+//
+// Older instructions stage the generated search index explicitly:
+//   git add -- <files> .cockpit/search-index.json
+// Once a knowledge repo untracks and gitignores that file, git add refuses it
+// ("paths are ignored") and exits 1, which breaks those commands. When the
+// index is both ignored and untracked in the target repository, this shim drops
+// that one pathspec from `git add` and runs the rest unchanged. If nothing is
+// left to add, it exits 0 without running git. Every other invocation, and any
+// `git add` that uses --force or names the index while it is still tracked,
+// is passed straight through to the real git.
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const INDEX = '.cockpit/search-index.json';
+
+function realGit() {
+  const self = fs.realpathSync.native(fileURLToPath(import.meta.url));
+  const selfDir = path.dirname(self);
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, 'git');
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      const real = fs.realpathSync.native(candidate);
+      if (real === self || path.dirname(real) === selfDir) continue;
+      if (!fs.statSync(real).isFile()) continue;
+      return candidate;
+    } catch { /* not here */ }
+  }
+  return null;
+}
+
+const git = realGit();
+if (!git) {
+  process.stderr.write('git: command not found\n');
+  process.exit(127);
+}
+
+function exec(args) {
+  const result = spawnSync(git, args, { stdio: 'inherit' });
+  if (result.error) {
+    process.stderr.write(`git: ${result.error.message}\n`);
+    process.exit(127);
+  }
+  if (result.signal) process.kill(process.pid, result.signal);
+  process.exit(result.status ?? 1);
+}
+
+function quiet(args, cwd) {
+  return spawnSync(git, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+}
+
+// Only understand plain git [-C <dir>]... add [paths] [--] [paths].
+// Anything else is passed to real git unchanged.
+function locateAdd(args) {
+  let cwd = process.cwd();
+  let i = 0;
+  while (i < args.length && args[i] === '-C') {
+    if (i + 1 >= args.length || args[i + 1] === '') return null;
+    cwd = path.resolve(cwd, args[i + 1]);
+    i += 2;
+  }
+  if (args[i] !== 'add') return null;
+  return { cwd, addAt: i };
+}
+
+function rewriteAdd(args) {
+  const loc = locateAdd(args);
+  if (!loc) return null;
+
+  // Environment variables can redirect git or change how pathspecs are read.
+  const overrides = [
+    'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
+    'GIT_PREFIX', 'GIT_NAMESPACE', 'GIT_OBJECT_DIRECTORY',
+    'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_LITERAL_PATHSPECS',
+    'GIT_ICASE_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS',
+  ];
+  if (overrides.some((name) => process.env[name] !== undefined)) return null;
+
+  const rest = args.slice(loc.addAt + 1);
+  let separator = false;
+  const hits = new Set();
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (!separator && arg === '--') {
+      separator = true;
+      continue;
+    }
+    // Do not try to interpret options, including force and bundled flags.
+    if (!separator && arg.startsWith('-')) return null;
+    if (arg === INDEX) hits.add(i);
+  }
+  if (hits.size === 0) return null;
+
+  const top = quiet(['rev-parse', '--show-toplevel', '--show-prefix'], loc.cwd);
+  if (top.status !== 0) return null;
+  const output = top.stdout.endsWith('\n') ? top.stdout.slice(0, -1) : top.stdout;
+  const split = output.lastIndexOf('\n');
+  if (split < 0) return null;
+  const root = output.slice(0, split);
+  const prefix = output.slice(split + 1);
+  // The documented relative path names this index only at the repository root.
+  if (!root || prefix !== '') return null;
+
+  const ignored = quiet(['check-ignore', '-q', '--no-index', '--', INDEX], root);
+  const tracked = quiet(['ls-files', '--error-unmatch', '--', INDEX], root);
+  if (ignored.status !== 0 || tracked.status !== 1) return null;
+
+  const kept = rest.filter((_, i) => !hits.has(i));
+  // Only the first -- can be a separator; every later argument is a path.
+  const sep = kept.indexOf('--');
+  const remaining = sep === -1 ? kept.length : kept.length - 1;
+  return {
+    args: [...args.slice(0, loc.addAt + 1), ...kept],
+    nothingLeft: remaining === 0,
+  };
+}
+
+let rewritten = null;
+try {
+  rewritten = rewriteAdd(process.argv.slice(2));
+} catch {
+  rewritten = null;
+}
+if (!rewritten) exec(process.argv.slice(2));
+if (rewritten.nothingLeft) process.exit(0);
+exec(rewritten.args);

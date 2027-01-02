@@ -1,21 +1,8 @@
 #!/usr/bin/env node
-import fs from 'node:fs';
-import path from 'node:path';
 import { resolveRoot } from '../lib/config.mjs';
 import { assertNode20 } from '../lib/paths.mjs';
 import { EXIT_BUSY, LockError, assertWriteAllowed, parseDuration, validateHolder } from '../lib/lock.mjs';
-import { buildSearchIndex, discoverHtmlPages, extractIndexPage, renderedAtForHtml, rootRelative } from '../lib/contract.mjs';
-import { expectedCurrentIndex, pageSection, readNavManifest } from '../lib/nav.mjs';
-import { isMovedStub } from '../lib/site-checks.mjs';
-
-// Section label for search results: the nav label of the page's top-level folder,
-// a title-cased folder name for sections outside the nav, or "" for root pages.
-function sectionLabel(nav, pagePath) {
-  const index = expectedCurrentIndex(nav.items, pagePath);
-  if (index >= 0) return nav.items[index].label;
-  if (!pagePath.includes('/')) return '';
-  return pageSection(pagePath).replace(/[-_]+/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase());
-}
+import { writeSearchIndex } from '../lib/search-index.mjs';
 
 function usage() {
   return `Usage: node scripts/search-index.mjs [--root <path>] [--holder <name>] [--lock-wait <duration>]
@@ -60,18 +47,6 @@ function parseArgs(argv) {
   return options;
 }
 
-function generate(root) {
-  const nav = readNavManifest(root);
-  const pages = [];
-  for (const file of discoverHtmlPages(root)) {
-    const pagePath = rootRelative(root, file);
-    const html = fs.readFileSync(file, 'utf8');
-    if (isMovedStub(html)) continue; // moved stubs keep old links working but stay out of search
-    pages.push({ renderedAt: renderedAtForHtml(html), record: extractIndexPage({ pagePath, html, section: nav.present ? sectionLabel(nav, pagePath) : undefined }) });
-  }
-  return buildSearchIndex(pages);
-}
-
 try {
   assertNode20();
   const options = parseArgs(process.argv.slice(2));
@@ -87,13 +62,8 @@ try {
     waitMs: options.lockWait === undefined ? 10_000 : parseDuration(options.lockWait, '--lock-wait'),
     stderr: process.stderr,
   });
-  const index = generate(root);
-  const dir = path.join(root, '.cockpit');
-  const target = path.join(dir, 'search-index.json');
-  const temp = path.join(dir, `.search-index.${process.pid}.tmp`);
-  fs.writeFileSync(temp, `${JSON.stringify(index, null, 2)}\n`, 'utf8');
-  fs.renameSync(temp, target);
-  process.stdout.write(`Wrote ${target} (${index.page_count} page(s))\n`);
+  const { target, pageCount } = writeSearchIndex(root);
+  process.stdout.write(`Wrote ${target} (${pageCount} page(s))\n`);
 } catch (error) {
   process.stderr.write(`${error.name}: ${error.message}\n`);
   process.exitCode = error instanceof LockError && error.code === 'lock_busy' ? EXIT_BUSY : 1;

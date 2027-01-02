@@ -173,7 +173,7 @@ Lint codes:
 
 ## Requirement 7: static browser search artifacts
 
-If a knowledge repo has pages, v1 expects a derived search index at `.cockpit/search-index.json` and a starter search page at `search/index.html` when the starter template is used.
+If a knowledge repo has pages, v1 expects a derived search index at `.cockpit/search-index.json` (derived data, which the repo may leave untracked and gitignored; `serve.mjs` rebuilds it at startup and on request when it is missing or stale, and `lock.mjs run` refreshes it around each locked command) and a starter search page at `search/index.html` when the starter template is used.
 
 Search index format:
 
@@ -212,6 +212,8 @@ Rules:
 Staleness rule:
 
 - `stale-search-index` fires not only when a page's valid `cockpit:rendered-at` is newer than `generated_at`, but also when the shared page-discovery set differs from the set of `path` values in the index. Timestamp comparison alone misses a page added with a `rendered-at` no newer than the current maximum and misses a page deleted after generation (leaving a phantom index entry); comparing the two `path` sets closes both cases cheaply. Because lint and the generator share the same discovery helper, a regenerated index can clear the warning.
+
+When writing the index, the kit also writes a content fingerprint of the page paths, page contents, and navigation manifest to `.cockpit/.search-index-fingerprint.json` alongside it. The server and lock commands compare this fingerprint to detect changes, including edits that occur within the same timestamp tick. This file is derived data and is gitignored in the starter template; for other Git repositories the kit adds a local exclude rule. If the index is missing during a write lock, the server returns the last good index from memory or builds a response in memory without writing to disk.
 
 Serving rule:
 

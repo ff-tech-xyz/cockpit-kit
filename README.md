@@ -57,7 +57,7 @@ Resolve the configured knowledge repo:
 node ~/.local/share/cockpit-kit/skill/scripts/where.mjs --json
 ```
 
-Generate search index data:
+Generate search index data (derived data; a knowledge repo may gitignore `.cockpit/search-index.json`, and `serve.mjs` and `lock.mjs run` rebuild it when it is missing or stale):
 
 ```bash
 node ~/.local/share/cockpit-kit/skill/scripts/search-index.mjs --root /path/to/knowledge-repo

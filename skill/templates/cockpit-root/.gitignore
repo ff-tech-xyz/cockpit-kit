@@ -1,2 +1,5 @@
 # Cockpit Kit advisory write lock (skill/scripts/lock.mjs); never commit it.
 /.cockpit/lock*
+# Generated search index (derived data); serve.mjs and lock.mjs rebuild it when missing or stale.
+.cockpit/search-index.json
+/.cockpit/.search-index-fingerprint.json
