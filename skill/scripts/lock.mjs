@@ -3,6 +3,7 @@
 // See README "Multi-agent write lock" and skill/SKILL.md "Write Lock".
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 import fs from 'node:fs';
 import { ArgumentError, resolveRoot } from '../lib/config.mjs';
 import { assertNode20 } from '../lib/paths.mjs';
@@ -10,6 +11,7 @@ import {
   DEFAULT_TTL_MS, EXIT_BUSY, GITIGNORE_PATTERN, LockError, acquireLock, describeLock, lockIgnoredByGit, lockStatus,
   parseDuration, releaseLock, renewLock, validateHolder,
 } from '../lib/lock.mjs';
+import { refreshSearchIndex } from '../lib/search-index.mjs';
 
 function usage() {
   return `Usage: node scripts/lock.mjs <command> [options]
@@ -111,6 +113,29 @@ function publicRecord(lock) {
   return rest;
 }
 
+
+// The generated search index may be untracked and gitignored. Older
+// instructions still name it in `git add`, which git refuses once it is
+// ignored. Put a small git shim first on PATH for the locked command; it drops
+// that one pathspec only when the index is ignored and untracked.
+const GIT_SHIM_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'lib', 'git-shim');
+
+function childEnv(env, holder) {
+  const out = { ...env, COCKPIT_LOCK_HOLDER: holder };
+  if (process.platform !== 'win32' && fs.existsSync(path.join(GIT_SHIM_DIR, 'git'))) {
+    out.PATH = GIT_SHIM_DIR + path.delimiter + (env.PATH ?? '');
+  }
+  return out;
+}
+
+// Keep the derived search index present and current on disk without committing
+// it. Never fails the lock operation.
+function refreshIndex(root, stderr, when) {
+  const result = refreshSearchIndex(root, { respectLock: false });
+  if (result.rebuilt) stderr.write('Refreshed .cockpit/search-index.json (' + result.reason + ', ' + when + ' the locked command).\n');
+  else if (result.error) stderr.write('Warning: could not refresh .cockpit/search-index.json (' + when + ' the locked command): ' + result.error.message + '\n');
+}
+
 async function runCommand(root, options, { env, stdout, stderr }) {
   const holder = holderFrom(options, env);
   if (!options.command || options.command.length === 0) throw new ArgumentError('run requires a command after --, e.g. lock.mjs run --holder me -- git status');
@@ -118,6 +143,7 @@ async function runCommand(root, options, { env, stdout, stderr }) {
   const result = await acquireLock(root, { holder, purpose: options.purpose, ttlMs, waitMs, pidBound: true });
   warnIfTracked(root, stderr);
   stderr.write(`${reportAcquire(result, holder, stderr)}\n`);
+  refreshIndex(root, stderr, 'before');
   // If this holder already had the lock (an outer acquire or run), leave it in
   // place afterwards; only release what this invocation created.
   const ownsLock = !result.renewed;
@@ -135,7 +161,7 @@ async function runCommand(root, options, { env, stdout, stderr }) {
   // A separate process group keeps shell descendants under the same cancellation
   // boundary. Commands that deliberately daemonize must not write under this lock.
   const grouped = process.platform !== 'win32';
-  const child = spawn(file, args, { detached: grouped, stdio: 'inherit', env: { ...env, COCKPIT_LOCK_HOLDER: holder } });
+  const child = spawn(file, args, { detached: grouped, stdio: 'inherit', env: childEnv(env, holder) });
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
   const forward = (signal) => {
     if (!child.pid) return;
@@ -178,6 +204,7 @@ async function runCommand(root, options, { env, stdout, stderr }) {
   }
   clearInterval(heartbeat);
   for (const signal of signals) process.off(signal, forward);
+  refreshIndex(root, stderr, 'after');
   if (ownsLock) {
     try {
       const released = releaseLock(root, { holder, token });
@@ -228,6 +255,12 @@ export async function main(argv, { env = process.env, stdout = process.stdout, s
   }
   if (sub === 'release') {
     const holder = options.force ? (options.holder ?? env.COCKPIT_LOCK_HOLDER) : holderFrom(options, env);
+    const held = lockStatus(root);
+    if (held.locked && holder && held.lock?.holder === holder) {
+      const refreshed = refreshSearchIndex(root, { respectLock: false });
+      if (refreshed.rebuilt) stderr.write('Refreshed .cockpit/search-index.json (' + refreshed.reason + ', before releasing the lock).' + '\n');
+      else if (refreshed.error) stderr.write('Warning: could not refresh .cockpit/search-index.json before releasing the lock: ' + refreshed.error.message + '\n');
+    }
     const result = releaseLock(root, { holder, force: Boolean(options.force) });
     const text = result.reason === 'not_locked' ? 'Cockpit write lock: not locked; nothing to release.'
       : result.released ? `Released cockpit write lock (was ${describeLock(result.lock)}).`

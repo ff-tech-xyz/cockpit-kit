@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { parseServeConfig } from '../lib/serve-config.mjs';
 import { ArgumentError, RootResolutionError, CockpitRootValidationError } from '../lib/config.mjs';
 import { assertNode20, expandHome, isPathInside } from '../lib/paths.mjs';
+import { generateSearchIndex, parseSearchIndex, refreshSearchIndex, searchIndexPath, serializeSearchIndex } from '../lib/search-index.mjs';
 import { IntentError } from '../lib/intents/core.mjs';
 import { createIntentsApi, csrfTokenFor, validateWebhookUrl } from '../lib/intents/http.mjs';
 import { IntentStore } from '../lib/intents/store.mjs';
@@ -164,7 +165,78 @@ function isGitPath(relative) {
   return relative.split('/').some((segment) => segment.toLowerCase() === '.git');
 }
 
-function resolveServedFile(root, rawUrl) {
+function refreshAndLog(root, log) {
+  const result = refreshSearchIndex(root);
+  if (result.error) log('Warning: could not refresh .cockpit/search-index.json: ' + result.error.message);
+  return result;
+}
+
+function safeSearchIndexLocation(root) {
+  const realRoot = fs.realpathSync.native(root);
+  const dir = path.join(root, '.cockpit');
+  for (const candidate of [dir, searchIndexPath(root)]) {
+    const link = fs.lstatSync(candidate, { throwIfNoEntry: false });
+    if (!link) continue;
+    let real;
+    try {
+      real = fs.realpathSync.native(candidate);
+    } catch (error) {
+      if (error.code === 'ENOENT' && !link.isSymbolicLink()) continue;
+      if (error.code === 'ENOENT') return false;
+      throw error;
+    }
+    if (!isPathInside(real, realRoot)) return false;
+    const relative = path.relative(realRoot, real).split(path.sep).join('/');
+    if (isGitPath(relative)) return false;
+    if (candidate !== dir && isCockpitPrivatePath(relative) && relative !== allowedCockpitPath) return false;
+  }
+  return true;
+}
+
+function resolveSearchIndex(root, context) {
+  const log = context?.log ?? ((message) => process.stderr.write(message + '\n'));
+  if (!safeSearchIndexLocation(root)) return { status: 404 };
+  const refreshed = refreshAndLog(root, log);
+  // Always look again: another process may have created or removed the file.
+  if (!safeSearchIndexLocation(root)) return { status: 404 };
+  const file = searchIndexPath(root);
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
+  let existing = null;
+  if (stat?.isFile()) {
+    try {
+      const data = fs.readFileSync(file);
+      if (parseSearchIndex(data)) existing = data;
+    } catch (error) {
+      if (error.code !== 'ENOENT') log('Warning: could not read .cockpit/search-index.json: ' + error.message);
+    }
+  }
+  const response = (body) => ({ status: 200, body, size: body.length, type: 'application/json; charset=utf-8' });
+  if (existing && refreshed.error) {
+    // A read-only root cannot save a rebuilt index. Serve a fresh one in memory.
+    try {
+      return response(Buffer.from(serializeSearchIndex(generateSearchIndex(root))));
+    } catch (error) {
+      log('Warning: could not build .cockpit/search-index.json in memory: ' + error.message);
+    }
+  }
+  if (existing) {
+    if (context) context.lastGood = existing;
+    return response(existing);
+  }
+  // No usable index on disk, for example because it was removed while a write
+  // lock is held. Never write while respecting that lock; answer from memory.
+  if (context?.lastGood) return response(context.lastGood);
+  try {
+    const body = Buffer.from(serializeSearchIndex(generateSearchIndex(root)));
+    if (context) context.lastGood = body;
+    return response(body);
+  } catch (error) {
+    log('Warning: could not build .cockpit/search-index.json in memory: ' + error.message);
+    return { status: 500 };
+  }
+}
+
+function resolveServedFile(root, rawUrl, context) {
   const relative = safeRelativePath(rawUrl);
   if (relative === undefined) return { status: 400 };
   const normalized = relative.endsWith('/') ? `${relative}index.html` : relative;
@@ -178,6 +250,10 @@ function resolveServedFile(root, rawUrl) {
     file = path.join(candidate, 'index.html');
     stat = fs.statSync(file, { throwIfNoEntry: false });
   }
+  // The search index is derived data and may be untracked, so a fresh clone
+  // or checkout can lack it, and edits that were never followed by
+  // search-index.mjs can leave it stale. Rebuild it here when needed.
+  if (normalized === allowedCockpitPath) return resolveSearchIndex(root, context);
   if (!stat || !stat.isFile()) return { status: 404 };
 
   const real = fs.realpathSync.native(file);
@@ -462,6 +538,7 @@ export function createServeServer(config, {
 } = {}) {
   let api = null;
   let identity = null;
+  const searchContext = { log, lastGood: null };
   // One CSRF secret for the intents and account APIs, so a session has one
   // CSRF token for both. With --passkeys it is random per start; without, it
   // is derived from the server token as before.
@@ -498,8 +575,18 @@ export function createServeServer(config, {
     }
 
     if (req.method !== 'GET' && req.method !== 'HEAD') return responseText(res, 405, 'Method not allowed\n');
-    const resolved = resolveServedFile(config.root, req.url);
+    const resolved = resolveServedFile(config.root, req.url, searchContext);
     if (resolved.status !== 200) return responseText(res, resolved.status, resolved.status === 400 ? 'Bad path\n' : 'Not found\n');
+
+    if (resolved.body) {
+      res.writeHead(200, {
+        'Content-Type': contentTypes.get('.json') ?? resolved.type,
+        'Content-Length': String(resolved.size),
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(req.method === 'HEAD' ? undefined : resolved.body);
+      return undefined;
+    }
 
     let stream;
     if (req.method !== 'HEAD') {
@@ -521,6 +608,8 @@ export function createServeServer(config, {
   if (config.write) api = createWriteApi(server, config, { authFor, csrfSecret }, env);
   // With --passkeys the per-start token authenticates nothing, so it is not exposed or printed.
   server.cockpitToken = config.passkeys ? null : token;
+  // Embedded servers start serving through listen() as well.
+  server.on('listening', () => { refreshAndLog(config.root, log); });
   return server;
 }
 

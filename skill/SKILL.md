@@ -90,7 +90,7 @@ For `upstream:<source-id>` pages, resolve the source id from `.cockpit/sources.t
 
 For accumulated collections such as inboxes, boards, lists, queues, or watchlists, sort durable data and rendered cards newest-first by the most specific available captured/added/created date unless the page is explicitly chronological or the operator says otherwise.
 
-After any render or page delete, regenerate the search index before committing:
+After any render or page delete, regenerate the search index before committing. The index is derived data: a knowledge repo may leave `.cockpit/search-index.json` untracked and gitignored, and `serve.mjs` and `lock.mjs run` rebuild it when it is missing or stale. Regenerate it, but do not stage or commit it:
 
 ```bash
 node <skill-dir>/scripts/search-index.mjs --root "$COCKPIT_ROOT"
@@ -139,7 +139,7 @@ Pages use the theme tokens from `cockpit.css` (`--ink`, `--surface`, `--rule`, .
 If `COCKPIT_ROOT/.git/` exists, commit every file-changing operation in the knowledge repo.
 
 - Use `git -C "$COCKPIT_ROOT" status --short` to inspect changes.
-- Stage only files touched by this operation, never `git add -A` by habit.
+- Stage only files touched by this operation, never `git add -A` by habit. Never stage `.cockpit/search-index.json`; it is generated output.
 - Commit with `git -C "$COCKPIT_ROOT" commit -m "<type>: <subject>"`.
 - Use conventional prefixes: `feat:`, `fix:`, `docs:`, or `chore:`.
 - Keep the subject concise and describe the change.
@@ -161,8 +161,10 @@ node <skill-dir>/scripts/lock.mjs status --root "$COCKPIT_ROOT"
 
   ```bash
   node <skill-dir>/scripts/lock.mjs run --holder <your-name> --purpose "<short note>" --wait 2m --root "$COCKPIT_ROOT" -- \
-    sh -c '<your edit/render step> && node <skill-dir>/scripts/lint.mjs --root "$COCKPIT_ROOT" && node <skill-dir>/scripts/search-index.mjs --root "$COCKPIT_ROOT" && git -C "$COCKPIT_ROOT" add -- <your files> .cockpit/search-index.json && git -C "$COCKPIT_ROOT" commit -m "<type>: <subject>" && git -C "$COCKPIT_ROOT" pull --rebase && git -C "$COCKPIT_ROOT" push'
+    sh -c '<your edit/render step> && node <skill-dir>/scripts/lint.mjs --root "$COCKPIT_ROOT" && node <skill-dir>/scripts/search-index.mjs --root "$COCKPIT_ROOT" && git -C "$COCKPIT_ROOT" add -- <your files> && git -C "$COCKPIT_ROOT" commit -m "<type>: <subject>" && git -C "$COCKPIT_ROOT" pull --rebase && git -C "$COCKPIT_ROOT" push'
   ```
+
+  Do not add `.cockpit/search-index.json`: it is generated, and repos may gitignore it. Inside `lock run`, a `git add` that still names it succeeds and skips it once the repo ignores it and no longer tracks it.
 
   Commands inside `lock run` see `COCKPIT_LOCK_HOLDER`, so `search-index.mjs` proceeds under your lock. Outside a lock, pass `--holder <your-name>` to `search-index.mjs` only if you hold the lock.
 - To hold the lock across several separate tool calls, `lock.mjs acquire --holder <your-name> --purpose "..." --wait 2m` first and always `lock.mjs release --holder <your-name>` at the end, including after failures. Keep `--ttl` (default `10m`) longer than the work, or re-run `acquire` to renew.
